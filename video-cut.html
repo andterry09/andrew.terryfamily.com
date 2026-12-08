@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Video Cutter - Cut Parts Out</title>
+<style>
+  body { font-family: 'Segoe UI', sans-serif; background: #141c26; color: #fff; max-width: 800px; margin: 0 auto; padding: 20px; }
+  a { color: #ffd700; }
+  h1 { text-align: center; }
+  .card { background: rgba(44,62,80,.92); border-radius: 14px; padding: 18px; margin: 16px 0; }
+  video { width: 100%; border-radius: 10px; background: #000; max-height: 50vh; }
+  button, input[type=file] { font-size: 1rem; }
+  button { background: linear-gradient(90deg,#4caf50,#2196f3); color: #fff; border: none; border-radius: 8px; padding: 10px 18px; cursor: pointer; margin: 4px; font-weight: 600; }
+  button:hover { transform: scale(1.04); }
+  button.danger { background: #e53935; }
+  button.small { padding: 6px 12px; font-size: .9rem; }
+  input[type=text], input[type=number] { padding: 8px; border-radius: 8px; border: 1px solid #555; font-size: 1rem; width: 110px; }
+  #bar { height: 26px; border-radius: 8px; background: #4caf50; position: relative; overflow: hidden; margin: 12px 0; }
+  .cutblock { position: absolute; top: 0; bottom: 0; background: #e53935; }
+  #cutsList { list-style: none; padding: 0; }
+  #cutsList li { background: rgba(0,0,0,.4); margin: 6px 0; padding: 8px 12px; border-radius: 8px; }
+  #status { background: rgba(0,0,0,.5); padding: 10px; border-radius: 8px; min-height: 40px; white-space: pre-wrap; }
+  .hint { color: #bbb; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>✂️ Video Cutter</h1>
+<p style="text-align:center"><a href="index.html">← Back to Gamli</a></p>
+
+<div class="card">
+  <h2>1. Upload your video</h2>
+  <input type="file" id="file" accept="video/*">
+  <p class="hint">Your video stays on your computer. Nothing is uploaded to a server.<br>
+  Big files (over ~300MB) may crash the browser — for your 1GB Minecraft video use CapCut or QuickTime instead.</p>
+  <video id="vid" controls></video>
+  <p>Duration: <span id="dur">—</span> | Now: <span id="now">0:00</span></p>
+</div>
+
+<div class="card">
+  <h2>2. Cut parts out</h2>
+  <p>Type seconds or mm:ss, or use “Use now” to grab the current spot in the video.</p>
+  <div>
+    Start: <input type="text" id="cs" placeholder="0:30" value="0:00">
+    <button class="small" id="setStart">Use now</button>
+    End: <input type="text" id="ce" placeholder="1:00" value="0:10">
+    <button class="small" id="setEnd">Use now</button>
+    <button id="addCut">Cut this part out</button>
+  </div>
+  <div id="bar"></div>
+  <ul id="cutsList"></ul>
+  <label><input type="checkbox" id="skip" checked> Skip cut parts when playing (preview)</label>
+</div>
+
+<div class="card">
+  <h2>3. Download finished video</h2>
+  <button id="exportBtn">Make + Download my video</button>
+  <p id="status">Pick a video first.</p>
+  <a id="dl" style="display:none" download="cut-video.mp4"><button>⬇️ Download finished product</button></a>
+</div>
+
+<script type="module">
+import { FFmpeg } from 'https://unpkg.com/@ffmpeg/ffmpeg@0.12.6/dist/esm/index.js';
+import { fetchFile, toBlobURL } from 'https://unpkg.com/@ffmpeg/util@0.12.1/dist/esm/index.js';
+
+const fileInput = document.getElementById('file');
+const vid = document.getElementById('vid');
+const durEl = document.getElementById('dur');
+const nowEl = document.getElementById('now');
+const bar = document.getElementById('bar');
+const cutsList = document.getElementById('cutsList');
+const statusEl = document.getElementById('status');
+const dl = document.getElementById('dl');
+let cuts = []; // {start, end}
+let fileName = 'input.mp4';
+let ffmpeg = null;
+let loaded = false;
+
+function parseTime(s) {
+  s = String(s).trim();
+  if (!s) return 0;
+  if (/^\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+  const parts = s.split(':').map(Number);
+  if (parts.some(isNaN)) return NaN;
+  let v = 0;
+  for (const p of parts) v = v * 60 + p;
+  return v;
+}
+function fmt(s) {
+  if (!isFinite(s) || s < 0) s = 0;
+  const m = Math.floor(s / 60), sec = Math.floor(s % 60);
+  return m + ':' + String(sec).padStart(2, '0');
+}
+function setStatus(t) { statusEl.textContent = t; }
+
+fileInput.addEventListener('change', () => {
+  const f = fileInput.files[0];
+  if (!f) return;
+  fileName = f.name;
+  vid.src = URL.createObjectURL(f);
+  cuts = [];
+  render();
+  setStatus('Loaded: ' + f.name + '\nAdd parts to cut out, then Export.');
+});
+
+vid.addEventListener('loadedmetadata', () => { durEl.textContent = fmt(vid.duration); render(); });
+vid.addEventListener('timeupdate', () => {
+  nowEl.textContent = fmt(vid.currentTime);
+  if (document.getElementById('skip').checked) {
+    for (const c of cuts) {
+      if (vid.currentTime >= c.start && vid.currentTime < c.end - 0.15) {
+        vid.currentTime = c.end;
+        break;
+      }
+    }
+  }
+});
+
+document.getElementById('setStart').onclick = () => document.getElementById('cs').value = fmt(vid.currentTime);
+document.getElementById('setEnd').onclick = () => document.getElementById('ce').value = fmt(vid.currentTime);
+
+document.getElementById('addCut').onclick = () => {
+  if (!vid.duration) { alert('Upload a video first!'); return; }
+  let a = parseTime(document.getElementById('cs').value);
+  let b = parseTime(document.getElementById('ce').value);
+  if (!isFinite(a) || !isFinite(b)) { alert('Use times like 0:30 or 90'); return; }
+  if (b < a) [a, b] = [b, a];
+  a = Math.max(0, a); b = Math.min(vid.duration, b);
+  if (b - a < 0.2) { alert('That cut is too short.'); return; }
+  cuts.push({ start: a, end: b });
+  cuts.sort((x, y) => x.start - y.start);
+  render();
+};
+
+function render() {
+  cutsList.innerHTML = '';
+  cuts.forEach((c, i) => {
+    const li = document.createElement('li');
+    li.textContent = `❌ Cut ${fmt(c.start)} → ${fmt(c.end)} `;
+    const b = document.createElement('button');
+    b.textContent = 'Undo'; b.className = 'small danger';
+    b.onclick = () => { cuts.splice(i, 1); render(); };
+    li.appendChild(b);
+    cutsList.appendChild(li);
+  });
+  // red blocks on green bar
+  bar.querySelectorAll('.cutblock').forEach(e => e.remove());
+  const d = vid.duration || 1;
+  for (const c of cuts) {
+    const div = document.createElement('div');
+    div.className = 'cutblock';
+    div.style.left = (c.start / d * 100) + '%';
+    div.style.width = ((c.end - c.start) / d * 100) + '%';
+    bar.appendChild(div);
+  }
+}
+
+function keepSegments() {
+  const d = vid.duration;
+  const segs = [];
+  let pos = 0;
+  for (const c of cuts) {
+    if (c.start > pos) segs.push([pos, c.start]);
+    pos = Math.max(pos, c.end);
+  }
+  if (pos < d) segs.push([pos, d]);
+  return segs.filter(([a, b]) => b - a > 0.2);
+}
+
+document.getElementById('exportBtn').onclick = async () => {
+  const f = fileInput.files[0];
+  if (!f) { alert('Upload a video first!'); return; }
+  if (!cuts.length) { alert('Add at least one cut first!'); return; }
+  const segs = keepSegments();
+  if (!segs.length) { alert('You cut out everything! Undo a cut.'); return; }
+  try {
+    setStatus('Loading editor (first time takes ~30 sec)...');
+    if (!ffmpeg) ffmpeg = new FFmpeg();
+    if (!loaded) {
+      const base = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm';
+      await ffmpeg.load({
+        coreURL: await toBlobURL(base + '/ffmpeg-core.js', 'text/javascript'),
+        wasmURL: await toBlobURL(base + '/ffmpeg-core.wasm', 'application/wasm'),
+      });
+      loaded = true;
+    }
+    setStatus('Reading your video...');
+    // find actual written name: use fixed name
+    const inName = 'input.dat';
+    await ffmpeg.writeFile(inName, await fetchFile(f));
+
+    const names = [];
+    for (let i = 0; i < segs.length; i++) {
+      const [a, b] = segs[i];
+      const out = `part${i}.mp4`;
+      setStatus(`Cutting... keep part ${i + 1}/${segs.length} (${fmt(a)} → ${fmt(b)})`);
+      // fast seek + stream copy (cuts on keyframes, fastest for big files)
+      await ffmpeg.exec(['-ss', String(a), '-i', inName, '-t', String(b - a), '-c', 'copy', '-movflags', '+faststart', out]);
+      names.push(out);
+    }
+    let finalName = 'finished.mp4';
+    if (names.length === 1) {
+      await ffmpeg.exec(['-i', names[0], '-c', 'copy', '-movflags', '+faststart', finalName]);
+    } else {
+      const list = names.map(n => `file '${n}'`).join('\n');
+      await ffmpeg.writeFile('list.txt', list);
+      setStatus('Joining parts together...');
+      await ffmpeg.exec(['-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', '-movflags', '+faststart', finalName]);
+    }
+    setStatus('Done! Get your video below ⬇️');
+    const data = await ffmpeg.readFile(finalName);
+    const blob = new Blob([data.buffer], { type: 'video/mp4' });
+    dl.href = URL.createObjectURL(blob);
+    dl.style.display = 'inline-block';
+  } catch (e) {
+    console.error(e);
+    setStatus('Error: ' + e.message + '\nIf the file is huge (500MB+), the browser runs out of memory. Use CapCut or QuickTime for big videos.');
+  }
+};
+</script>
+</body>
+</html>
